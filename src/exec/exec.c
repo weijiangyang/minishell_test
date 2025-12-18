@@ -1,0 +1,305 @@
+#include "../../include/minishell.h"
+
+int apply_redirs(t_redir *r)
+{
+    int fd;
+    while (r)
+    {
+        if (r->type == REDIR_INPUT) // <
+        {
+            fd = open(r->filename, O_RDONLY);
+            if (fd < 0)
+            {
+                perror(r->filename);
+                return 1;
+            }
+            if (dup2(fd, STDIN_FILENO) < 0)
+            {
+                perror("dup2 infile");
+                close(fd);
+                return 1;
+            }
+            close(fd);
+        }
+        else if (r->type == REDIR_OUTPUT) // >
+        {
+            fd = open(r->filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0)
+            {
+                perror(r->filename);
+                return 1;
+            }
+            if (dup2(fd, STDOUT_FILENO) < 0)
+            {
+                perror("dup2 outfile");
+                close(fd);
+                return 1;
+            }
+            close(fd);
+        }
+        else if (r->type == REDIR_APPEND) // >>
+        {
+            fd = open(r->filename, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd < 0)
+            {
+                perror(r->filename);
+                return 1;
+            }
+            if (dup2(fd, STDOUT_FILENO) < 0)
+            {
+                perror("dup2 append");
+                close(fd);
+                return 1;
+            }
+            close(fd);
+        }
+        else if (r->type == HEREDOC) // << (heredoc_fd 已保存为读端)
+        {
+            if (r->heredoc_fd < 0)
+                return 1;
+            if (dup2(r->heredoc_fd, STDIN_FILENO) < 0)
+            {
+                perror("dup2 heredoc");
+                return 1;
+            }
+            close(r->heredoc_fd);
+            r->heredoc_fd = -1;
+        }
+        r = r->next;
+    }
+    return 0;
+}
+
+static int apply_redirs_nocmd(t_redir *r)
+{
+    int fd;
+    while (r)
+    {
+        if (r->type == REDIR_OUTPUT)
+        {
+            fd = open(r->filename, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0)
+            {
+                perror("Error opening output file");
+                return 1;
+            }
+            close(fd);
+        }
+        else if (r->type == REDIR_APPEND)
+        {
+            fd = open(r->filename, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd < 0)
+            {
+                perror("Error opening append file");
+                return 1;
+            }
+            close(fd);
+        }
+        else if (r->type == REDIR_INPUT)
+        {
+            fd = open(r->filename, O_RDONLY);
+            if (fd < 0)
+            {
+                perror("Error opening input file");
+                return 1;
+            }
+            close(fd);
+        }
+        else if (r->type == HEREDOC)
+        {
+            if (r->heredoc_fd < 0)
+                return 1;
+            close(r->heredoc_fd);
+            r->heredoc_fd = -1;
+        }
+        r = r->next;
+    }
+    return 0;
+}
+
+static void close_heredoc_fds(t_redir *r)
+{
+    while (r)
+    {
+        if (r->type == HEREDOC && r->heredoc_fd >= 0)
+        {
+            close(r->heredoc_fd);
+            r->heredoc_fd = -1;
+        }
+        r = r->next;
+    }
+}
+
+// 执行命令节点（fork + exec 或内建）
+static int exec_cmd_node(ast *n, t_env **env)
+{
+    pid_t   pid;
+    int     status;
+    int     stdin_bak;
+    int     stdout_bak;
+
+    if (!n)
+        return (1);
+
+    /* ================================
+     * 纯重定向（无命令）
+     * ================================ */
+    if (!n->argv && n->redir)
+    {
+        if (apply_redirs_nocmd(n->redir))
+            g_status = 1;
+        else
+            g_status = 0;
+        return (g_status);
+    }
+
+    /* ================================
+     * builtin
+     * ================================ */
+    if (is_builtin(n->argv[0]))
+    {
+        stdin_bak = dup(STDIN_FILENO);
+        stdout_bak = dup(STDOUT_FILENO);
+
+        if (n->redir && apply_redirs(n->redir))
+        {
+            g_status = 1;
+        }
+        else
+        {
+            g_status = exec_builtin(n, env);
+        }
+
+        dup2(stdin_bak, STDIN_FILENO);
+        dup2(stdout_bak, STDOUT_FILENO);
+        close(stdin_bak);
+        close(stdout_bak);
+
+        return (g_status);
+    }
+
+    /* ================================
+     * external command
+     * ================================ */
+    pid = fork();
+    if (pid < 0)
+    {
+        perror("fork");
+        g_status = 1;
+        return (1);
+    }
+
+    /* ---------- child ---------- */
+    if (pid == 0)
+    {
+        setup_child_signals();
+
+        if (n->redir && apply_redirs(n->redir))
+            exit(1);
+
+        execvp(n->argv[0], n->argv);
+        perror(n->argv[0]);
+        exit(127);
+    }
+
+    /* ---------- parent ---------- */
+    setup_parent_exec_signals();
+    close_heredoc_fds(n->redir);
+
+    waitpid(pid, &status, 0);
+
+    if (WIFEXITED(status))
+        g_status = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status))
+        g_status = 128 + WTERMSIG(status);
+
+    return (g_status);
+}
+
+int exec_ast(ast *n, t_env **env, t_minishell *minishell)
+{
+    if (!n)
+        return 0;
+    switch (n->type)
+    {
+    case NODE_CMD:
+        return exec_cmd_node(n, env);
+    case NODE_PIPE:
+    {
+        // 管道：创建 pipe，然后 fork 两个子进程
+        int pipefd[2];
+        if (pipe(pipefd) < 0)
+        {
+            perror("pipe");
+            return 1;
+        }
+        pid_t pid1 = fork();
+        if (pid1 < 0)
+        {
+            perror("fork");
+            return 1;
+        }
+        if (pid1 == 0)
+        {
+            // 左侧命令：输出端写入 pipe
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+            int rc = exec_ast(n->left, env, minishell);
+            exit(rc);
+        }
+
+        pid_t pid2 = fork();
+        if (pid2 < 0)
+        {
+            perror("fork");
+            return 1;
+        }
+        if (pid2 == 0)
+        {
+            // 右侧命令：从 pipe 读入
+            close(pipefd[1]);
+            dup2(pipefd[0], STDIN_FILENO);
+            close(pipefd[0]);
+            int rc = exec_ast(n->right, env, minishell);
+            exit(rc);
+        }
+
+        // 父进程：关闭管道端点，等待子进程
+        close(pipefd[0]);
+        close(pipefd[1]);
+        int status1, status2;
+        waitpid(pid1, &status1, 0);
+        waitpid(pid2, &status2, 0);
+        // 这里我们简单返回右侧命令的状态
+        if (WIFEXITED(status2))
+            return WEXITSTATUS(status2);
+        return 1;
+    }
+    case NODE_SUBSHELL:
+    {
+        pid_t pid = fork();
+        if (pid < 0)
+        {
+            perror("fork for subshell");
+            return 1;
+        }
+        if (pid == 0)
+        {
+            int rc = exec_ast(n->sub, env, minishell);
+            exit(rc);
+        }
+        else
+        {
+            int status = 0;
+            waitpid(pid, &status, 0);
+            if (WIFEXITED(status))
+                return WEXITSTATUS(status);
+            return 1;
+        }
+    }
+    default:
+        fprintf(stderr, "Unknown AST node type %d\n", n->type);
+        return 1;
+    }
+}
